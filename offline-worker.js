@@ -58,9 +58,20 @@ self.addEventListener('fetch', event => {
   );
   if (isMainNavigation) {
     event.respondWith((async () => {
-      // Return the saved app immediately, including on a network that silently drops requests.
+      // Online visitors reach the new site while saved copies still open offline.
+      const controller = new AbortController();
+      const deadline = setTimeout(() => controller.abort(), 3500);
+      let response;
+      try {
+        response = await fetch(request, {cache: 'reload', signal: controller.signal});
+        if (response.ok) return response;
+      } catch {
+        // A browser with a saved copy can open it while disconnected.
+      } finally {
+        clearTimeout(deadline);
+      }
       const saved = await caches.match(offlinePage.href, {cacheName});
-      return saved || fetch(request);
+      return saved || response || Response.error();
     })());
   } else if (url.pathname === offlinePage.pathname || offlineAssets.includes(url.href)) {
     event.respondWith((async () => {
