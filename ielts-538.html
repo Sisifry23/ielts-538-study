@@ -504,6 +504,8 @@ dialog dd { margin: 2px 0 0; color: var(--muted); }
 .quiz-summary p strong { font-size: 24px; color: var(--brand-dark); }
 .summary-actions { display: flex; flex-wrap: wrap; gap: 7px; justify-content: center; }
 .question-meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+.question-labels { display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; }
+.question-meta > span { white-space: nowrap; }
 .question-heading { margin-block: 8px 11px; font-size: 20px; line-height: 1.35; }
 .question-passage { border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px; background: var(--tint); margin: 0 0 12px; }
 .question-passage .case-row { display: block; margin-bottom: 8px; }
@@ -574,7 +576,7 @@ dialog dd { margin: 2px 0 0; color: var(--muted); }
   .page-nav a { padding-inline: 2px; }
   .practice-layout, .calendar-layout { grid-template-columns: 1fr; gap: 9px; }
   .practice-config, .practice-stage, .calendar-surface, .calendar-summary { padding: 12px; }
-  .practice-settings { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; margin-top: 6px; }
+  .practice-settings { grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) minmax(0, .8fr); gap: 5px; margin-top: 6px; }
   .practice-settings select { padding-inline: 3px; min-height: 39px; font-size: 14px; }
   .config-note { margin: 7px 0 4px; min-height: 17px; }
   .subpage { margin-top: 17px; }
@@ -895,7 +897,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
             </label>
           </div>
           <p class="config-note" id="config-note" aria-live="polite"></p>
-          <button type="submit" class="button primary" id="practice-start" data-icon="arrow">开始练习</button>
+          <button type="submit" class="button primary" id="practice-start" data-icon="arrow"><span id="practice-start-label">开始练习</span></button>
         </form>
         <div id="practice-stage" class="surface practice-stage" aria-live="polite"></div>
       </div>
@@ -1058,7 +1060,10 @@ const history = readHistory();
 const statuses = new Map();
 const mistakes = new Map(Object.entries(history.mistakes || {}));
 const checkIns = new Map(Object.entries(history.checkIns || {}));
-const practicedWords = new Set(Array.isArray(history.practicedWords) ? history.practicedWords : []);
+const practicedWords = new Set();
+const practiceRoundStarts = new Map();
+const lastPracticedAt = new Map();
+let lastPracticeScope = history.lastPracticeScope;
 let view = 'cards';
 let playingAudio;
 let cardReading;
@@ -1079,12 +1084,10 @@ const entries = cards.map((card, index) => {
   };
 });
 const vocabularyWords = new Set(entries.map(card => card.word));
+mergePracticeHistory(history);
 // Earlier versions only stored which individual words had entries in the mistake book.
 for (const mistake of mistakes.values()) {
   if (vocabularyWords.has(mistake.word)) practicedWords.add(mistake.word);
-}
-for (const word of practicedWords) {
-  if (!vocabularyWords.has(word)) practicedWords.delete(word);
 }
 let lastWord = entries.some(card => card.word === history.lastWord) ? history.lastWord : '';
 let mode = history.mode === 'recall' ? 'recall' : 'browse';
@@ -1098,18 +1101,27 @@ let scrollFrame;
 let scrollSaveTimer;
 let storageAvailable = true;
 
+function mergePracticeHistory(saved) {
+  if (Array.isArray(saved.practicedWords)) {
+    for (const word of saved.practicedWords) {
+      if (vocabularyWords.has(word)) practicedWords.add(word);
+    }
+  }
+  for (const [records, timestamps] of [[saved.practiceRoundStarts, practiceRoundStarts], [saved.lastPracticedAt, lastPracticedAt]]) {
+    for (const [key, time] of Object.entries(records || {})) {
+      if (Number.isFinite(time) && time > (timestamps.get(key) || 0)) timestamps.set(key, time);
+    }
+  }
+}
+
 function saveHistory() {
   try {
-    const savedPractice = readHistory().practicedWords;
-    if (Array.isArray(savedPractice)) {
-      for (const word of savedPractice) {
-        if (vocabularyWords.has(word)) practicedWords.add(word);
-      }
-    }
+    mergePracticeHistory(readHistory());
     localStorage.setItem(storageKey, JSON.stringify({
       statuses: Object.fromEntries(statuses), lastWord, mode,
       mistakes: Object.fromEntries(mistakes), checkIns: Object.fromEntries(checkIns),
-      practicedWords: [...practicedWords],
+      practicedWords: [...practicedWords], lastPracticeScope,
+      practiceRoundStarts: Object.fromEntries(practiceRoundStarts), lastPracticedAt: Object.fromEntries(lastPracticedAt),
     }));
   } catch {
     if (storageAvailable) report('此浏览器暂时无法保存进度');
@@ -1513,6 +1525,9 @@ const practiceConfig = byId('practice-config');
 const practiceMode = byId('practice-mode');
 const practiceScope = byId('practice-scope');
 const practiceSize = byId('practice-size');
+const practiceStart = byId('practice-start');
+const scopeLabels = new Map([...practiceScope.options].map(option => [option.value, option.textContent]));
+if (scopeLabels.has(lastPracticeScope)) practiceScope.value = lastPracticeScope;
 const stage = byId('practice-stage');
 let quiz;
 let mistakeFilter = 'open';
@@ -1555,25 +1570,50 @@ function unresolved() {
   return [...mistakes.values()].filter(item => !item.fixed && entryByWord.has(item.word)).sort((a, b) => b.updated - a.updated);
 }
 
-function poolForScope() {
-  if (practiceScope.value === 'mistakes') return unresolved().slice(0, Number(practiceSize.value)).map(item => ({
-    card: entryByWord.get(item.word), type: item.type,
-  }));
-  const scope = practiceScope.value;
-  return entries.filter(card =>
+function mistakeQuestions(records) {
+  const byWord = new Map();
+  for (const item of records) {
+    if (!byWord.has(item.word)) byWord.set(item.word, {card: entryByWord.get(item.word), type: item.type});
+  }
+  return [...byWord.values()];
+}
+
+function practicePlan(scope) {
+  if (scope === 'mistakes') {
+    const remaining = mistakeQuestions(unresolved());
+    return {total: remaining.length, remaining};
+  }
+  const pool = entries.filter(card =>
     scope === 'all' || (scope === 'extended' && card.reading) || String(card.group) === scope || (scope === 'review' && statuses.get(card.word) === 'review')
   ).map(card => ({card}));
+  const startedAt = practiceRoundStarts.get(scope);
+  // Reuse older practice records for the first round, even if another scope was selected then.
+  const remaining = pool.filter(({card}) => startedAt
+    ? (lastPracticedAt.get(card.word) || 0) <= startedAt
+    : !practicedWords.has(card.word));
+  return {total: pool.length, remaining};
 }
 
 function updateConfig() {
-  const revisiting = practiceScope.value === 'mistakes';
+  const scope = practiceScope.value;
+  const revisiting = scope === 'mistakes';
+  const {total, remaining} = practicePlan(scope);
+  const count = Math.min(Number(practiceSize.value), remaining.length);
+  const roundFinished = !revisiting && total > 0 && !count;
   practiceMode.disabled = revisiting;
-  const available = poolForScope().length;
-  const count = Math.min(Number(practiceSize.value), available);
-  byId('practice-start').disabled = !available;
-  byId('config-note').textContent = available
-    ? revisiting ? '订正时沿用每道题的原题型。' : '本组 ' + count + ' 题，逐题查看解析。'
-    : revisiting ? '错题本目前没有待订正的题。' : '词卡页的「加入生词」可以把词收进这里。';
+  practiceStart.disabled = !total;
+  practiceStart.value = roundFinished ? 'next-round' : 'start';
+  byId('practice-start-label').textContent = roundFinished ? '开始下一轮' : '开始练习';
+  const note = byId('config-note');
+  if (revisiting) {
+    note.textContent = count ? `待订正 ${total} 词，下一组 ${count} 题，沿用原题型。` : '错题本目前没有待订正的题。';
+  } else if (!total) {
+    note.textContent = '词卡页的「加入生词」可以把词收进这里。';
+  } else if (roundFinished) {
+    note.textContent = `本轮 ${total} 词已练完，可以开始下一轮。`;
+  } else {
+    note.textContent = `本轮已练 ${total - remaining.length} / ${total} 词，剩 ${remaining.length} 词。下一组 ${count} 题。`;
+  }
 }
 
 function formSignature(phrase) {
@@ -1609,11 +1649,12 @@ function distractorsFor(card, answer) {
   return [...closelyMatched, ...fallback].slice(0, 3);
 }
 
-function startQuiz(items, ordered = false) {
-  const selected = (ordered ? items : shuffled(items)).slice(0, Number(practiceSize.value));
+function startQuiz(items, scope) {
+  const selected = (scope === 'mistakes' ? items : shuffled(items)).slice(0, Number(practiceSize.value));
   if (!selected.length) return;
+  stopAudio();
   const selectedMode = practiceMode.value;
-  quiz = {position: 0, correct: 0, answered: 0, items: selected.map((item, index) => ({
+  quiz = {scope, position: 0, correct: 0, answered: 0, items: selected.map((item, index) => ({
     card: item.card,
     type: item.type || (selectedMode === 'mixed' ? index % 2 === 0 ? 'choice' : 'blank' : selectedMode),
   }))};
@@ -1671,16 +1712,20 @@ function explanation(question) {
 
 function renderQuestion(focusQuestion = false) {
   if (!quiz) {
-    stage.innerHTML = `<div class="stage-empty"><span class="section-icon">${icon('practice')}</span><h2>准备好就开始</h2><p>选好范围和题型，做完一题就能查看答案和解析。</p></div>`;
+    stage.innerHTML = `<div class="stage-empty"><span class="section-icon">${icon('practice')}</span><h2>准备好就开始</h2><p>普通练习中，提交答案或查看解析后，本轮会跳过该词。</p></div>`;
     return;
   }
+  const scopeLabel = escapeHtml(scopeLabels.get(quiz.scope));
   if (quiz.position >= quiz.items.length) {
     const guessedCount = quiz.items.filter(item => item.result?.guessed).length;
+    const {total, remaining} = practicePlan(quiz.scope);
+    const roundNote = remaining.length ? `本轮还剩 ${remaining.length} 词。` : `本轮 ${total} 词已练完。`;
     stage.innerHTML = `<div class="stage-empty quiz-summary">
       <span class="section-icon">${icon('check')}</span><h2 tabindex="-1">这组练习完成了</h2>
+      <p class="practice-summary-scope">练习范围 · ${scopeLabel}</p>
       <p><strong>${quiz.correct}</strong> / ${quiz.answered} 题答对</p>
       ${guessedCount ? `<p>其中 ${guessedCount} 题标记为蒙对，已加入待订正。</p>` : ''}
-      <p>提交答案或查看解析后，词卡计入学习进度。重复练习只计一次。</p>
+      ${quiz.scope !== 'mistakes' && total ? `<p>${roundNote}</p>` : ''}
       <div class="summary-actions">
         <button type="button" class="button primary" data-practice-action="restart">再练一组</button>
         <a class="button secondary" href="#mistakes">打开错题本</a>
@@ -1706,7 +1751,7 @@ function renderQuestion(focusQuestion = false) {
     </label>`;
   stage.innerHTML = `
     <div class="question-meta">
-      <span class="section-label">${isChoice ? '选择题' : '填空题'}</span>
+      <div class="question-labels"><span class="section-label">${scopeLabel}</span><span>${isChoice ? '选择题' : '填空题'}</span></div>
       <span>第 <strong>${quiz.position + 1}</strong> / ${quiz.items.length} 题</span>
     </div>
     <h2 class="question-heading" tabindex="-1">${isChoice ? '哪一项与原文意思最接近？' : '用词库中的对应表达补全题干'}</h2>
@@ -1734,7 +1779,10 @@ function submitAnswer(response, skipped = false) {
   const correct = !skipped && (question.type === 'choice' ? response === answer : normalizeAnswer(answer) === normalized);
   question.result = {correct, response, skipped};
   quiz.answered += 1;
-  practicedWords.add(question.card.word);
+  mergePracticeHistory(readHistory());
+  const word = question.card.word;
+  practicedWords.add(word);
+  lastPracticedAt.set(word, Math.max(Date.now(), lastPracticedAt.get(word) || 0, ...practiceRoundStarts.values()) + 1);
   if (correct) quiz.correct += 1;
   const key = questionKey(question);
   const item = mistakes.get(key);
@@ -1885,13 +1933,28 @@ function retry(items) {
   practiceScope.value = 'mistakes';
   focusRetry = view !== 'practice';
   location.hash = 'practice';
-  startQuiz(items.map(item => ({card: entryByWord.get(item.word), type: item.type})), true);
+  startQuiz(mistakeQuestions(items), 'mistakes');
 }
 
-practiceConfig.addEventListener('change', updateConfig);
+practiceConfig.addEventListener('change', event => {
+  if (event.target === practiceScope) {
+    lastPracticeScope = practiceScope.value;
+    saveHistory();
+  }
+  updateConfig();
+});
 practiceConfig.addEventListener('submit', event => {
   event.preventDefault();
-  startQuiz(poolForScope(), practiceScope.value === 'mistakes');
+  const scope = practiceScope.value;
+  mergePracticeHistory(readHistory());
+  let plan = practicePlan(scope);
+  if (!plan.remaining.length && plan.total && practiceStart.value === 'next-round') {
+    practiceRoundStarts.set(scope, Math.max(Date.now(), ...lastPracticedAt.values()));
+    saveHistory();
+    plan = practicePlan(scope);
+  }
+  startQuiz(plan.remaining, scope);
+  updateConfig();
 });
 stage.addEventListener('submit', event => {
   event.preventDefault();
